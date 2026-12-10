@@ -1,0 +1,7 @@
+.env
+session.json
+state.json.tmp
+debug.png
+debug.html
+.venv/
+__pycache__/

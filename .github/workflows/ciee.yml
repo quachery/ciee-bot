@@ -1,0 +1,93 @@
+name: CIEE kontrol
+
+on:
+  workflow_dispatch:          # cron-job.org 10 dakikada bir tetikler; çalışan varsa sıraya girer
+  schedule:
+    - cron: "*/30 * * * *"    # yedek
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ciee-bot
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 355      # GitHub sınırı 360 dk; bot 330 dk sonra kendisi düzgünce kapanır
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - run: pip install -r requirements.txt
+
+      - name: Chromium önbelleği
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: pw-${{ runner.os }}-${{ hashFiles('requirements.txt') }}
+
+      - run: python -m playwright install --with-deps chromium
+
+      - name: Önceki durumu getir
+        uses: actions/cache/restore@v4
+        with:
+          path: data.enc
+          key: ciee-data-${{ github.run_id }}
+          restore-keys: ciee-data-
+
+      - name: Şifreyi çöz
+        env:
+          DATA_KEY: ${{ secrets.DATA_KEY }}
+        run: |
+          if [ -f data.enc ]; then
+            openssl enc -d -aes-256-cbc -pbkdf2 -pass env:DATA_KEY -in data.enc | tar xz || echo "Çözülemedi, sıfırdan başlıyor"
+          fi
+
+      - name: CIEE'yi sürekli kontrol et
+        env:
+          CIEE_USERNAME: ${{ secrets.CIEE_USERNAME }}
+          CIEE_PASSWORD: ${{ secrets.CIEE_PASSWORD }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          MAX_RUNTIME_MIN: "330"
+          CHECK_INTERVAL: ${{ vars.CHECK_INTERVAL || '45' }}
+          FULL_REFRESH_MIN: ${{ vars.FULL_REFRESH_MIN }}
+          TARGET_KEYWORDS: ${{ vars.TARGET_KEYWORDS }}
+          WORK_START: ${{ vars.WORK_START }}
+          WORK_END: ${{ vars.WORK_END }}
+          LIVING_PER_WEEK: ${{ vars.LIVING_PER_WEEK }}
+          TRAVEL_COST: ${{ vars.TRAVEL_COST }}
+          PROGRAM_COST: ${{ vars.PROGRAM_COST }}
+          GOAL: ${{ vars.GOAL }}
+          SECOND_JOB_WAGE: ${{ vars.SECOND_JOB_WAGE }}
+          AUTO_APPLY: ${{ vars.AUTO_APPLY }}
+          AUTO_APPLY_MAX: ${{ vars.AUTO_APPLY_MAX }}
+          COVER_LETTER: ${{ vars.COVER_LETTER }}
+          BUDDY_USERNAME: ${{ secrets.BUDDY_USERNAME }}
+          BUDDY_PASSWORD: ${{ secrets.BUDDY_PASSWORD }}
+          BUDDY_COVER_LETTER: ${{ vars.BUDDY_COVER_LETTER }}
+        run: python ciee_bot.py --loop
+
+      - name: Şifrele
+        if: always()
+        env:
+          DATA_KEY: ${{ secrets.DATA_KEY }}
+        run: |
+          files=$(ls state.json session.json session_buddy.json 2>/dev/null || true)
+          if [ -n "$files" ]; then
+            tar cz $files | openssl enc -aes-256-cbc -pbkdf2 -pass env:DATA_KEY -out data.enc
+            rm -f state.json session.json debug.png apply.png
+          fi
+
+      - name: Durumu kaydet
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: data.enc
+          key: ciee-data-${{ github.run_id }}-${{ github.run_attempt }}
