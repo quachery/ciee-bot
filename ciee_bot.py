@@ -1606,10 +1606,13 @@ class Bot:
 
     def apply_all(self, hid, h, jobs, loud=True):
         """Hız için: önce sırayla iki hesapla da başvuruyu GÖNDERİR (Ahmed, sonra Bora),
-        doğrulamayı (My Hosts) ikisi de gönderildikten sonra yapar."""
+        doğrulamayı (My Hosts) ikisi de gönderildikten sonra yapar.
+        Son bilinen durumda aktif başvurusu olan hesap EN SONA alınır: onun My Hosts kontrolü
+        (önbellek eskiyse ~10 sn) diğer hesabın başvurusunu geciktirmesin."""
         job = jobs[0]
         lines, shots, results, sent = [], [], {}, []
-        for key, who, sc in self.accounts():
+        accs = sorted(self.accounts(), key=lambda x: bool((self.acc(x[0]).get("active") or {}).get("names")))
+        for key, who, sc in accs:
             r = self.pre_check(key, who, h, hid, sc)
             if r:
                 results[key] = r[0]
