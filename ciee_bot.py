@@ -59,6 +59,8 @@ BUDDY_PASSWORD = env("BUDDY_PASSWORD")
 BUDDY_NAME = env("BUDDY_NAME", "Bora")
 BUDDY_COVER_LETTER = env("BUDDY_COVER_LETTER")
 BUDDY_SESSION_FILE = env("BUDDY_SESSION_FILE", "session_buddy.json")
+# Bora SADECE bu işverenlere otomatik başvurur (adında geçmesi yeter, virgülle ayır). Boş "" = her uygun ilana.
+BUDDY_ONLY = [k.strip().lower() for k in env("BUDDY_ONLY", "island house").split(",") if k.strip()]
 TG_TOKEN = env("TELEGRAM_BOT_TOKEN")
 TG_CHAT = env("TELEGRAM_CHAT_ID")
 
@@ -1517,6 +1519,8 @@ class Bot:
         w = esc(who)
         if hid in a["applied"] or a["tries"].get(hid, 0) >= APPLY_TRY_MAX:
             return "done", ""
+        if key == "buddy" and BUDDY_ONLY and not any(b in h.get("name", "").lower() for b in BUDDY_ONLY):
+            return "done", ""     # Bora sadece BUDDY_ONLY listesindeki işverenlere başvurur (sessizce geç)
         if self.ok_count(key) >= AUTO_APPLY_MAX:
             return "skip", (f"⏸ <b>{w}</b>: otomatik başvuru limiti ({AUTO_APPLY_MAX}) dolu → "
                             f"<b>uygunsa elle başvur</b>")
@@ -1713,7 +1717,8 @@ class Bot:
             else:
                 act = "aktif başvuru yok"
             when = datetime.fromtimestamp(c["time"], TR).strftime("%H:%M") if c else "-"
-            out.append(f"👤 {esc(who)}: {esc(act)} (kontrol {when}) · otomatik {self.ok_count(key)}/{AUTO_APPLY_MAX}")
+            out.append(f"👤 {esc(who)}: {esc(act)} (kontrol {when}) · otomatik {self.ok_count(key)}/{AUTO_APPLY_MAX}"
+                       + (f" · sadece: {esc(', '.join(BUDDY_ONLY))}" if key == "buddy" and BUDDY_ONLY else ""))
             if a.get("active_err"):
                 out.append(f"   ⚠️ son kontrol hatası: <code>{esc(a['active_err'])}</code>")
         return "\n" + "\n".join(out)
