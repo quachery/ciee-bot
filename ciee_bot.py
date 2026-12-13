@@ -61,6 +61,17 @@ BUDDY_COVER_LETTER = env("BUDDY_COVER_LETTER")
 BUDDY_SESSION_FILE = env("BUDDY_SESSION_FILE", "session_buddy.json")
 # Bora SADECE bu işverenlere otomatik başvurur (adında geçmesi yeter, virgülle ayır). Boş "" = her uygun ilana.
 BUDDY_ONLY = [k.strip().lower() for k in env("BUDDY_ONLY", "island house").split(",") if k.strip()]
+# --- Üçüncü hesap (arkadaş): bizim başvurularımızdan BAĞIMSIZ, aynı kriterlere uyan ilanlara başvurur (boşsa kapalı)
+FRIEND_USERNAME = env("FRIEND_USERNAME")
+FRIEND_PASSWORD = env("FRIEND_PASSWORD")
+FRIEND_NAME = env("FRIEND_NAME", "Arkadaş")
+FRIEND_COVER_LETTER = env("FRIEND_COVER_LETTER")
+FRIEND_SESSION_FILE = env("FRIEND_SESSION_FILE", "session_friend.json")
+# Arkadaş SADECE bu işverenlere başvurur (virgülle ayır). Boş "" = her uygun ilana.
+FRIEND_ONLY = [k.strip().lower() for k in env("FRIEND_ONLY", "").split(",") if k.strip()]
+# --- Hangi hesaplar otomatik başvursun: me (Ahmed), buddy (Bora), friend (arkadaş). Örn. sadece arkadaş: "friend"
+#     (İlan taraması her zaman Ahmed'in hesabıyla yapılır; bu ayar sadece başvuruları etkiler.)
+APPLY_ACCOUNTS = [k.strip().lower() for k in env("APPLY_ACCOUNTS", "me,buddy,friend").split(",") if k.strip()]
 TG_TOKEN = env("TELEGRAM_BOT_TOKEN")
 TG_CHAT = env("TELEGRAM_CHAT_ID")
 
@@ -1338,7 +1349,7 @@ class Scraper:
 class Bot:
     def __init__(self, scraper):
         self.s = scraper
-        self.buddy = None
+        self.extra = {}                                 # ek hesapların tarayıcıları (buddy, friend)
         self.pool = ThreadPoolExecutor(max_workers=1)   # harita sorguları arka planda (OSM: sırayla)
         self.futs = {}
         self.state = load_state()
@@ -1466,14 +1477,22 @@ class Bot:
     # ------------------------------------------------------------ Hesaplar ve aktif başvuru takibi
 
     def accounts(self):
-        """Başvuru sırası: önce Ahmed, sonra (ayarlıysa) Bora."""
-        accs = [("me", "Sen", self.s)]
-        if BUDDY_USERNAME and BUDDY_PASSWORD and BUDDY_COVER_LETTER:
-            if self.buddy is None:
-                self.buddy = Scraper(self.s.pw, BUDDY_USERNAME, BUDDY_PASSWORD, BUDDY_SESSION_FILE,
-                                     BUDDY_COVER_LETTER, key="buddy")
-            accs.append(("buddy", BUDDY_NAME, self.buddy))
+        """Başvuru yapan hesaplar (APPLY_ACCOUNTS): sıra Ahmed, Bora, arkadaş. Her hesap birbirinden bağımsız."""
+        accs = []
+        if "me" in APPLY_ACCOUNTS:
+            accs.append(("me", "Sen", self.s))
+        extras = [("buddy", BUDDY_NAME, BUDDY_USERNAME, BUDDY_PASSWORD, BUDDY_SESSION_FILE, BUDDY_COVER_LETTER),
+                  ("friend", FRIEND_NAME, FRIEND_USERNAME, FRIEND_PASSWORD, FRIEND_SESSION_FILE, FRIEND_COVER_LETTER)]
+        for key, who, user, pw, sess, letter in extras:
+            if key in APPLY_ACCOUNTS and user and pw and letter:
+                if key not in self.extra:
+                    self.extra[key] = Scraper(self.s.pw, user, pw, sess, letter, key=key)
+                accs.append((key, who, self.extra[key]))
         return accs
+
+    def close_extra(self):
+        for sc in self.extra.values():
+            sc.close()
 
     def acc(self, key):
         a = self.state.setdefault("acc", {}).setdefault(key, {})
@@ -1521,6 +1540,8 @@ class Bot:
             return "done", ""
         if key == "buddy" and BUDDY_ONLY and not any(b in h.get("name", "").lower() for b in BUDDY_ONLY):
             return "done", ""     # Bora sadece BUDDY_ONLY listesindeki işverenlere başvurur (sessizce geç)
+        if key == "friend" and FRIEND_ONLY and not any(b in h.get("name", "").lower() for b in FRIEND_ONLY):
+            return "done", ""
         if self.ok_count(key) >= AUTO_APPLY_MAX:
             return "skip", (f"⏸ <b>{w}</b>: otomatik başvuru limiti ({AUTO_APPLY_MAX}) dolu → "
                             f"<b>uygunsa elle başvur</b>")
@@ -1721,7 +1742,10 @@ class Bot:
                 act = "aktif başvuru yok"
             when = datetime.fromtimestamp(c["time"], TR).strftime("%H:%M") if c else "-"
             out.append(f"👤 {esc(who)}: {esc(act)} (kontrol {when}) · otomatik {self.ok_count(key)}/{AUTO_APPLY_MAX}"
-                       + (f" · sadece: {esc(', '.join(BUDDY_ONLY))}" if key == "buddy" and BUDDY_ONLY else ""))
+                       + (f" · sadece: {esc(', '.join(BUDDY_ONLY))}" if key == "buddy" and BUDDY_ONLY else "")
+                       + (f" · sadece: {esc(', '.join(FRIEND_ONLY))}" if key == "friend" and FRIEND_ONLY else ""))
+        if not out:
+            out.append("⚠️ Başvuru yapan hesap yok (APPLY_ACCOUNTS / hesap bilgilerini kontrol et)")
             if a.get("active_err"):
                 out.append(f"   ⚠️ son kontrol hatası: <code>{esc(a['active_err'])}</code>")
         return "\n" + "\n".join(out)
@@ -1807,7 +1831,7 @@ class Bot:
         elif cmd in ("/start", "/yardim", "/help"):
             tg_send("/durum – bot çalışıyor mu\n/liste – tüm pozisyonlar, 4 ay sonu tahminine göre\n"
                     "/hepsi – tüm ilanlar ayrıntılı\n/otomatik_kapat, /otomatik_ac – otomatik başvuru\n"
-                    "/aktif – iki hesabın My Hosts'unu şimdi kontrol et",
+                    "/aktif – başvuru yapan hesapların My Hosts'unu şimdi kontrol et",
                     chat_id=chat_id)
 
     def poll_commands(self, timeout=0):
@@ -1856,8 +1880,7 @@ def run_once():
             bot.handle_error(e)
         finally:
             s.close()
-            if bot.buddy:
-                bot.buddy.close()
+            bot.close_extra()
         bot.poll_commands()
 
 
@@ -1873,8 +1896,7 @@ def run_loop():
             try:
                 if time.time() - s.started > 6 * 3600 or (bot.errors_in_row and bot.errors_in_row % 3 == 0):
                     s.start()
-                    if bot.buddy:
-                        bot.buddy.close()
+                    bot.close_extra()
                 bot.check()
                 if not active_checked:      # açılışta bir kez iki hesabın My Hosts'una bak
                     bot.refresh_active()
@@ -1897,8 +1919,7 @@ def run_loop():
             while time.time() < end:
                 bot.poll_commands(timeout=int(max(1, min(50, end - time.time()))))
         s.close()
-        if bot.buddy:
-            bot.buddy.close()
+        bot.close_extra()
         bot.pool.shutdown(wait=False)
 
 

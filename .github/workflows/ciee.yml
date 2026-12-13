@@ -72,6 +72,13 @@ jobs:
           BUDDY_USERNAME: ${{ secrets.BUDDY_USERNAME }}
           BUDDY_PASSWORD: ${{ secrets.BUDDY_PASSWORD }}
           BUDDY_COVER_LETTER: ${{ vars.BUDDY_COVER_LETTER }}
+          BUDDY_ONLY: ${{ vars.BUDDY_ONLY }}
+          FRIEND_USERNAME: ${{ secrets.FRIEND_USERNAME }}
+          FRIEND_PASSWORD: ${{ secrets.FRIEND_PASSWORD }}
+          FRIEND_NAME: ${{ vars.FRIEND_NAME }}
+          FRIEND_COVER_LETTER: ${{ vars.FRIEND_COVER_LETTER }}
+          FRIEND_ONLY: ${{ vars.FRIEND_ONLY }}
+          APPLY_ACCOUNTS: ${{ vars.APPLY_ACCOUNTS }}
         run: python ciee_bot.py --loop
 
       - name: Şifrele
@@ -79,10 +86,10 @@ jobs:
         env:
           DATA_KEY: ${{ secrets.DATA_KEY }}
         run: |
-          files=$(ls state.json session.json session_buddy.json 2>/dev/null || true)
+          files=$(ls state.json session.json session_buddy.json session_friend.json 2>/dev/null || true)
           if [ -n "$files" ]; then
             tar cz $files | openssl enc -aes-256-cbc -pbkdf2 -pass env:DATA_KEY -out data.enc
-            rm -f state.json session.json debug.png apply.png
+            rm -f state.json session.json session_buddy.json session_friend.json debug.png apply_*.png
           fi
 
       - name: Durumu kaydet
