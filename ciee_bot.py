@@ -60,7 +60,9 @@ BUDDY_NAME = env("BUDDY_NAME", "Bora")
 BUDDY_COVER_LETTER = env("BUDDY_COVER_LETTER")
 BUDDY_SESSION_FILE = env("BUDDY_SESSION_FILE", "session_buddy.json")
 # Bora SADECE bu işverenlere otomatik başvurur (adında geçmesi yeter, virgülle ayır). Boş "" = her uygun ilana.
-BUDDY_ONLY = [k.strip().lower() for k in env("BUDDY_ONLY", "island house").split(",") if k.strip()]
+BUDDY_ONLY = [k.strip().lower() for k in env("BUDDY_ONLY", "").split(",") if k.strip()]
+# Ahmed ve Bora bu işverenlere ARTIK başvurmaz (geri çekilenler; virgülle ayır). Arkadaşı etkilemez.
+SKIP_HOSTS = [k.strip().lower() for k in env("SKIP_HOSTS", "island house").split(",") if k.strip()]
 # --- Üçüncü hesap (arkadaş): bizim başvurularımızdan BAĞIMSIZ, aynı kriterlere uyan ilanlara başvurur (boşsa kapalı)
 FRIEND_USERNAME = env("FRIEND_USERNAME")
 FRIEND_PASSWORD = env("FRIEND_PASSWORD")
@@ -126,7 +128,6 @@ MAX_RUNTIME_MIN = int(env("MAX_RUNTIME_MIN", "0"))      # --loop: bu kadar dakik
 
 # --- Otomatik başvuru
 AUTO_APPLY = env("AUTO_APPLY", "true").lower() == "true"
-AUTO_APPLY_MAX = int(env("AUTO_APPLY_MAX", "2"))         # hesap başına en fazla bu kadar doğrulanmış otomatik başvuru
 APPLY_RETRY_MIN = int(env("APPLY_RETRY_MIN", "3"))       # başvuramadığı uygun ilanı listede durdukça bu aralıkla tekrar dener
 APPLY_TRY_MAX = int(env("APPLY_TRY_MAX", "5"))           # bir ilana hesap başına en fazla bu kadar deneme
 ACTIVE_CHECK_MIN = int(env("ACTIVE_CHECK_MIN", "30"))    # My Hosts aktif başvuru kontrolünü bu kadar dakika hatırla
@@ -1520,6 +1521,9 @@ class Bot:
                 pass
             return cached["names"] if cached else None
         a["active"] = {"names": names, "time": time.time()}
+        for v in a["applied"].values():
+            # Geri çekilen/reddedilen başvuru aktif sayılmaz; kaydı kalır, yani aynı ilana tekrar başvurulmaz
+            v["status"] = "ok" if any(same_host(v.get("name", ""), n) for n in names) else "ended"
         a.pop("active_err", None)
         save_state(self.state)
         log(f"Aktif başvuru ({key}):", len(names))
@@ -1542,9 +1546,8 @@ class Bot:
             return "done", ""     # Bora sadece BUDDY_ONLY listesindeki işverenlere başvurur (sessizce geç)
         if key == "friend" and FRIEND_ONLY and not any(b in h.get("name", "").lower() for b in FRIEND_ONLY):
             return "done", ""
-        if self.ok_count(key) >= AUTO_APPLY_MAX:
-            return "skip", (f"⏸ <b>{w}</b>: otomatik başvuru limiti ({AUTO_APPLY_MAX}) dolu → "
-                            f"<b>uygunsa elle başvur</b>")
+        if key in ("me", "buddy") and any(b in h.get("name", "").lower() for b in SKIP_HOSTS):
+            return "done", ""     # başvurusu geri çekilen işveren: tekrar başvurma
         cached = a.get("active")
         if cached and not cached["names"]:
             names = []        # son kontrolde aktif başvuru yoktu: hız için tekrar bakmadan dene
@@ -1710,8 +1713,6 @@ class Bot:
                 a = self.acc(key)
                 if hid in a["applied"] or a["tries"].get(hid, 0) >= APPLY_TRY_MAX:
                     continue
-                if self.ok_count(key) >= AUTO_APPLY_MAX:
-                    continue
                 if time.time() - a["fail"].get(hid, 0) < APPLY_RETRY_MIN * 60:
                     continue
                 cached = a.get("active")
@@ -1741,13 +1742,15 @@ class Bot:
             else:
                 act = "aktif başvuru yok"
             when = datetime.fromtimestamp(c["time"], TR).strftime("%H:%M") if c else "-"
-            out.append(f"👤 {esc(who)}: {esc(act)} (kontrol {when}) · otomatik {self.ok_count(key)}/{AUTO_APPLY_MAX}"
+            out.append(f"👤 {esc(who)}: {esc(act)} (kontrol {when}) · aktif otomatik {self.ok_count(key)}"
                        + (f" · sadece: {esc(', '.join(BUDDY_ONLY))}" if key == "buddy" and BUDDY_ONLY else "")
                        + (f" · sadece: {esc(', '.join(FRIEND_ONLY))}" if key == "friend" and FRIEND_ONLY else ""))
         if not out:
             out.append("⚠️ Başvuru yapan hesap yok (APPLY_ACCOUNTS / hesap bilgilerini kontrol et)")
+        for key, who, _ in self.accounts():
+            a = self.acc(key)
             if a.get("active_err"):
-                out.append(f"   ⚠️ son kontrol hatası: <code>{esc(a['active_err'])}</code>")
+                out.append(f"   ⚠️ {esc(who)} son kontrol hatası: <code>{esc(a['active_err'])}</code>")
         return "\n" + "\n".join(out)
 
     def announce_start(self, hosts):
