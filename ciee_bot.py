@@ -77,27 +77,36 @@ APPLY_ACCOUNTS = [k.strip().lower() for k in env("APPLY_ACCOUNTS", "me,buddy,fri
 TG_TOKEN = env("TELEGRAM_BOT_TOKEN")
 TG_CHAT = env("TELEGRAM_CHAT_ID")
 
+# Artık ŞART DEĞİL: sadece housekeeping ilanlarını 🧹 ile işaretlemek ve formda aynı tür kutuları seçmek için.
 TARGET_KEYWORDS = [k.strip().lower() for k in env(
     "TARGET_KEYWORDS",
     "housekeep,room attendant,room cleaner,cleaner,cleaning,laundry,turndown,janitor,custodian",
 ).split(",") if k.strip()]
 
+# --- Başvurulmayacak pozisyonlar (başlıkta geçerse): yaş sınırı, ehliyet, sertifika veya yöneticilik gerektirenler
+EXCLUDE_KEYWORDS = [k.strip().lower() for k in env(
+    "EXCLUDE_KEYWORDS",
+    "bartend,barback,lifeguard,life guard,driver,delivery,manager,supervisor,chef,massage,nanny",
+).split(",") if k.strip()]
+# --- "Eğlenceli tatil yeri" ölçüsü (ünlü olmayan sahiller): merkezde en az bu kadar restoran+otel+dükkan olmalı
+LIVELY_MIN = int(env("LIVELY_MIN", "25"))
+
 # --- Ünlü sahiller (işveren adı veya konumunda geçmeli). Buradaki yerlere harita beklemeden hemen başvurulur.
 FAMOUS_PLACES = [k.strip().lower() for k in env(
     "FAMOUS_PLACES",
     "miami beach,south beach,fort lauderdale,key west,daytona beach,clearwater,st. pete beach,"
-    "panama city beach,destin,naples,myrtle beach,hilton head,outer banks,nags head,virginia beach,"
+    "panama city beach,destin,naples | florida,myrtle beach,hilton head,outer banks,nags head,virginia beach,"
     "ocean city,rehoboth beach,wildwood,cape may,atlantic city,seaside heights,montauk,hamptons,"
     "southampton,cape cod,hyannis,provincetown,nantucket,martha's vineyard,newport,old orchard beach,"
     "bar harbor,kennebunkport,ogunquit,gulf shores,galveston,south padre,santa monica,malibu,"
     "newport beach,huntington beach,laguna beach,san diego,la jolla,santa cruz,monterey,cannon beach,"
     "honolulu,waikiki,maui,lahaina,kauai",
-).split(",") if k.strip()]
+).split(",") if k.strip()]   # "naples | florida" = adı Naples VE eyaleti Florida
 # --- SADECE ünlü sahillere otomatik başvur: "true" yap. "false" = ünlü olmayan sahillere de (🟢 ise) başvurur.
 ONLY_FAMOUS = env("ONLY_FAMOUS", "false").lower() == "true"
-# --- Telegram mesajları: "housekeeping" = sadece housekeeping ilanları + başvurular,
-#     "apply" = sadece otomatik başvuru kriterine uyan ilanlar + başvurular, "all" = her ilan
-NOTIFY_MODE = env("NOTIFY_MODE", "housekeeping").lower()
+# --- Telegram mesajları: "apply" = sadece kriterlere uyan ilanlar (her pozisyon) + başvurular,
+#     "housekeeping" = sadece housekeeping ilanları + başvurular, "all" = her ilan
+NOTIFY_MODE = env("NOTIFY_MODE", "apply").lower()
 
 # --- Para hesabı
 def denv(name, default):
@@ -130,10 +139,10 @@ MAX_RUNTIME_MIN = int(env("MAX_RUNTIME_MIN", "0"))      # --loop: bu kadar dakik
 AUTO_APPLY = env("AUTO_APPLY", "true").lower() == "true"
 APPLY_RETRY_MIN = int(env("APPLY_RETRY_MIN", "3"))       # başvuramadığı uygun ilanı listede durdukça bu aralıkla tekrar dener
 APPLY_TRY_MAX = int(env("APPLY_TRY_MAX", "5"))           # bir ilana hesap başına en fazla bu kadar deneme
-ACTIVE_CHECK_MIN = int(env("ACTIVE_CHECK_MIN", "30"))    # My Hosts aktif başvuru kontrolünü bu kadar dakika hatırla
+ACTIVE_CHECK_MIN = int(env("ACTIVE_CHECK_MIN", "10"))    # My Hosts aktif başvuru kontrolünü bu kadar dakika hatırla
 COVER_LETTER = env("COVER_LETTER", (
     "Hello {host} team! My name is Ahmed and I am a computer engineering student at Istanbul Technical "
-    "University in Turkey. I am applying for your housekeeping position because I would love to spend my "
+    "University in Turkey. I am applying for your {job} position because I would love to spend my "
     "summer in {town}, working hard in a lively seaside community and meeting people from all over the world.\n\n"
     "I previously worked at a pharmacy where I served customers every day, so I am used to being friendly, "
     "careful and responsible in a busy environment. I am detail-oriented, physically active (I train with my "
@@ -143,6 +152,7 @@ COVER_LETTER = env("COVER_LETTER", (
     "share Turkish culture with my coworkers and guests. I am available from May 20 to mid-September. "
     "Thank you for considering my application!"))
 
+COAST_RADIUS = int(env("COAST_RADIUS", "3000"))       # metre: kasaba merkezine bu mesafede deniz kıyısı var mı
 NEARBY_RADIUS = int(env("NEARBY_RADIUS", "1500"))     # metre: kasaba merkezinin çevresinde iş yeri sayımı
 
 BASE = "https://beacon.ciee.org"
@@ -284,7 +294,8 @@ OSM_HEADERS = {"User-Agent": "ciee-job-watcher/1.0 (personal, non-commercial)"}
 
 
 def nearby_places(location):
-    """Kasaba merkezinin NEARBY_RADIUS metre çevresindeki restoran/kafe, otel/motel ve dükkan sayısı.
+    """Kasaba merkezinin NEARBY_RADIUS metre çevresindeki restoran/kafe, otel/motel ve dükkan sayısı,
+    ayrıca COAST_RADIUS içinde deniz kıyısı olup olmadığı (coast; göl ve nehir sayılmaz).
     Ücretsiz OpenStreetMap servisleri (Nominatim + Overpass). Hata olursa None."""
     if not location:
         return None
@@ -300,13 +311,14 @@ def nearby_places(location):
         q = (f'[out:json][timeout:25];'
              f'nwr({a})[amenity~"^(restaurant|cafe|fast_food|bar|pub|ice_cream|food_court)$"];out count;'
              f'nwr({a})[tourism~"^(hotel|motel|guest_house|hostel|resort)$"];out count;'
-             f'nwr({a})[shop];out count;')
+             f'nwr({a})[shop];out count;'
+             f'way(around:{COAST_RADIUS},{lat},{lon})[natural=coastline];out count;')
         r = requests.post("https://overpass-api.de/api/interpreter", data={"data": q},
                           headers=OSM_HEADERS, timeout=40)
         counts = [int(e["tags"]["total"]) for e in r.json().get("elements", []) if e.get("type") == "count"]
-        if len(counts) != 3:
+        if len(counts) != 4:
             return None
-        return {"food": counts[0], "hotels": counts[1], "shops": counts[2]}
+        return {"food": counts[0], "hotels": counts[1], "shops": counts[2], "coast": counts[3]}
     except Exception as e:
         log("Harita verisi alınamadı:", type(e).__name__)
         return None
@@ -672,17 +684,46 @@ def is_coastal(h):
     return bool(h.get("coastal_text") or COASTAL_RE.search(f"{h.get('name', '')} {h.get('location', '')}"))
 
 
+def is_lively(h):
+    """Canlı tatil yeri mi? Harita verisi yoksa yürüme mesafesindeki restoranlara bakılır."""
+    near = h.get("nearby")
+    if near:
+        return near["food"] + near["hotels"] + near["shops"] >= LIVELY_MIN
+    c = h.get("community") or {}
+    return "Restaurants" in (c.get("walk_work") or []) + (c.get("walk_house") or [])
+
+
 def auto_apply_match(job, h):
-    """Senin istediğin iş: deniz kıyısında housekeeping.
+    """İstenen iş: deniz kenarında, canlı tatil yerinde, ikinci işe uygun HERHANGİ bir pozisyon
+    (EXCLUDE_KEYWORDS hariç).
     - Ünlü sahil (FAMOUS_PLACES): ilan 'ikinci iş yok' demiyorsa yeter -> harita beklemeden hemen başvurur.
-    - Diğer sahiller (ONLY_FAMOUS=false ise): ikinci iş puanı 🟢 (≥4) olmalı."""
-    if not (is_target(job) and is_coastal(h)):
+    - Diğer yerler (ONLY_FAMOUS=false ise): haritada deniz kıyısı + canlı merkez + ikinci iş puanı 🟢 (≥4)."""
+    if not is_target(job) or h.get("second_job_field") == "no" or h.get("second_job_negative"):
         return False
     if is_famous_place(h):
-        return not (h.get("second_job_field") == "no" or h.get("second_job_negative"))
-    if ONLY_FAMOUS:
+        return is_coastal(h)
+    if ONLY_FAMOUS or not is_coastal(h):
         return False
-    return second_job_score(h)[0] >= 4
+    near = h.get("nearby")
+    if near:
+        if not near.get("coast"):
+            return False      # göl/nehir kenarı (ya da eski kayıt: sonraki tam taramada yenilenir)
+    elif not COASTAL_RE.search(f"{h.get('name', '')} {h.get('location', '')}"):
+        return False          # harita yoksa işveren adı/konumu sahili açıkça göstermeli
+    return is_lively(h) and second_job_score(h)[0] >= 4
+
+
+def find_matches(h):
+    """Kriterlere uyan pozisyonlar: önce housekeeping, sonra en çok kazandıran (başvuru ilkine yapılır)."""
+    jobs = [j for j in h.get("jobs", []) if auto_apply_match(j, h)]
+    return sorted(jobs, key=lambda j: (not is_housekeeping(j), -finance(j, h)["final"]))
+
+
+def host_rank(h):
+    """Birden fazla uygun ilan varsa başvuru sırası: housekeeping olan > ünlü sahil > ikinci iş puanı > kazanç."""
+    best = max((finance(j, h)["final"] for j in h.get("jobs", [])), default=0)
+    hk = any(is_housekeeping(j) for j in find_matches(h))
+    return (not hk, not is_famous_place(h), -second_job_score(h)[0], -best)
 
 
 def priority(h):
@@ -697,27 +738,66 @@ def priority(h):
 
 def is_famous_place(h):
     s = f"{h.get('name', '')} {h.get('location', '')}".lower()
-    return any(p in s for p in FAMOUS_PLACES)
+    # Kelime sınırı: "destin" -> "destination" ile karışmasın
+    return any(all(re.search(rf"(?<![a-z]){re.escape(x.strip())}(?![a-z])", s) for x in p.split("|"))
+               for p in FAMOUS_PLACES)
 
 
-def is_target(job):
+def is_housekeeping(job):
     return any(k in job["title"].lower() for k in TARGET_KEYWORDS)
 
 
+def is_target(job):
+    """Başvurulabilir pozisyon: housekeeping şartı yok, sadece EXCLUDE_KEYWORDS elenir."""
+    return not any(k in job["title"].lower() for k in EXCLUDE_KEYWORDS)
+
+
 def has_target(h):
-    return any(is_target(j) for j in h.get("jobs", []))
+    """Ayrıntıları okunmaya değer mi?"""
+    if NOTIFY_MODE == "housekeeping" and any(is_housekeeping(j) for j in h.get("jobs", [])):
+        return True
+    return is_coastal(h) and any(is_target(j) for j in h.get("jobs", []))
 
 
-def shown_jobs(jobs):
-    """Mesajda/hesapta gösterilecek pozisyonlar: 'all' modu dışında sadece housekeeping."""
-    return list(jobs) if NOTIFY_MODE == "all" else [j for j in jobs if is_target(j)]
+def shown_jobs(jobs, h):
+    """Mesajda/listede gösterilecek pozisyonlar (NOTIFY_MODE'a göre)."""
+    if NOTIFY_MODE == "all":
+        return list(jobs)
+    if NOTIFY_MODE == "housekeeping":
+        return [j for j in jobs if is_housekeeping(j)]
+    return [j for j in jobs if auto_apply_match(j, h)]
+
+
+def pick_positions(labels, job_title):
+    """Başvuru penceresinde işaretlenecek kutuların sıraları: seçilen pozisyon (housekeeping ise benzerleri de)."""
+    def n(x):
+        return re.sub(r"[^a-z0-9]", "", x.lower())
+    t = n(job_title)
+    picked = [i for i, l in enumerate(labels) if n(l) == t]
+    if not picked:
+        picked = [i for i, l in enumerate(labels) if n(l) and (t in n(l) or n(l) in t)][:1]
+    if is_housekeeping({"title": job_title}):
+        picked += [i for i, l in enumerate(labels) if i not in picked and is_housekeeping({"title": l})]
+    if not picked and len(labels) == 1 and is_target({"title": labels[0]}):
+        picked = [0]
+    return picked
+
+
+def fill_letter(letter, host, town, job_title):
+    """{host}, {town}, {job} doldurur. Mektupta sabit 'housekeeping position' yazıyorsa
+    onu da başvurulan pozisyona çevirir (GitHub'daki mektupları değiştirmek gerekmez)."""
+    job = re.sub(r"\([^)]*\)|\b20\d\d\b|\bsummer\b|\bpositions?\b", " ", job_title, flags=re.I)
+    job = re.sub(r"\s+", " ", job).strip(" -–—,/") or "open"
+    if not is_housekeeping({"title": job_title}):
+        letter = re.sub(r"\bhousekeep(?:ing|er)(?=\s+(?:position|job|role)\b)", lambda m: job, letter, flags=re.I)
+    return letter.replace("{host}", host).replace("{town}", town).replace("{job}", job)
 
 
 # ------------------------------------------------------------------ Mesaj
 
 def fmt_job(job, h):
     f = finance(job, h)
-    icon = "🧹" if is_target(job) else "💼"
+    icon = "🧹" if is_housekeeping(job) else "💼"
     lines = [f"{icon} <b>{esc(job['title'])}</b>"]
     wage = f"${job['wage']:.2f}/saat" if job["wage"] else "ücret yazmıyor"
     tips = " + bahşiş" if job.get("tips") else ""
@@ -846,6 +926,28 @@ def same_host(a, b):
     return bool(a and b) and (a in b or b in a)
 
 
+def was_applied(name, seen):
+    """Bu işverene daha önce başvurulmuş mu? (aynı ad ya da biri diğerini içeriyor; çok kısa adlar hariç)"""
+    a = norm_host(name)
+    for x in map(norm_host, seen):
+        if a and x and (a == x or (min(len(a), len(x)) >= 8 and (a in x or x in a))):
+            return True
+    return False
+
+
+def parse_inactive(text):
+    """My Hosts'ta INACTIVE APPLICATIONS altındaki (geri çekilen/reddedilen) işveren adları; bölüm kapalıysa boş."""
+    lines = [l.strip() for l in text.split("\n") if l.strip()]
+    start = next((i for i, l in enumerate(lines) if re.search(r"INACTIVE APPLICATIONS", l, re.I)), None)
+    out = []
+    for l in lines[start + 1:] if start is not None else []:
+        if re.search(r"CONTACT CIEE", l, re.I):
+            break
+        if "," not in l and len(l) >= 3:
+            out.append(l)
+    return out
+
+
 def parse_my_hosts(text):
     """My Hosts sayfasında ACTIVE PLACEMENT APPLICATIONS altındaki işveren adları."""
     lines = [l.strip() for l in text.split("\n") if l.strip()]
@@ -890,6 +992,7 @@ class Scraper:
         self.logins = 0
         self.last_note = ""
         self.last_positions = []
+        self.last_inactive = []
 
     def start(self):
         self.close()
@@ -1155,6 +1258,26 @@ class Scraper:
     def local_url(self, url):
         return re.sub(r"/participant/\d+/", f"/participant/{self.get_pid()}/", url)
 
+    def open_inactive(self):
+        """Kapalı duran INACTIVE APPLICATIONS bölümünü tıklayıp açar, içindeki işveren adlarını okur."""
+        p = self.page
+        heads = p.get_by_text(re.compile(r"INACTIVE APPLICATIONS", re.I))
+        for i in reversed(range(min(heads.count(), 4))):
+            try:
+                if not heads.nth(i).is_visible():
+                    continue
+                heads.nth(i).click(timeout=3000)
+                for _ in range(8):                 # kartlar sonradan yüklenebiliyor
+                    time.sleep(0.5)
+                    names = parse_inactive(p.inner_text("body"))
+                    if names:
+                        time.sleep(1)
+                        return parse_inactive(p.inner_text("body")) or names
+            except Exception as e:
+                log("Inactive bölümü açılamadı:", type(e).__name__)
+        log("Inactive bölümünde başvuru okunamadı (boş olabilir)")
+        return []
+
     def active_apps(self):
         """My Hosts > ACTIVE PLACEMENT APPLICATIONS'taki işverenler (+ Placements sayfasındaki Active sekmesi).
         Boş liste = aktif başvuru yok."""
@@ -1171,7 +1294,9 @@ class Scraper:
             p.goto(url, wait_until="domcontentloaded")
             p.wait_for_function(wait_js, timeout=40_000)
         time.sleep(2.5)  # kartlar sonradan yüklenebiliyor
-        names = parse_my_hosts(p.inner_text("body"))
+        body = p.inner_text("body")
+        names = parse_my_hosts(body)
+        self.last_inactive = parse_inactive(body) or self.open_inactive()
         # İkinci kaynak: Placements sayfası (Active sekmesi, "PRIMARY PLACEMENT: X  Status: On Review")
         try:
             p.goto(f"{BASE}/participant/{pid}/placements", wait_until="domcontentloaded")
@@ -1244,32 +1369,36 @@ class Scraper:
             self._cancel(modal)
             return "fail", "pencerede başka bir başvurunun geri çekileceğine dair uyarı var, dokunmadım"
 
-        # Pozisyon kutucukları
-        checked = []
+        # Pozisyon kutucukları: sadece seçilen pozisyon
+        checked, labels = [], []
         boxes = modal.locator("input[type=checkbox]")
         for i in range(boxes.count()):
+            try:
+                labels.append(boxes.nth(i).evaluate(
+                    "e => ((e.closest('label') || e.parentElement || e).innerText || '').trim()"))
+            except Exception:
+                labels.append("")
+        for i in pick_positions(labels, job_title):
             cb = boxes.nth(i)
             try:
-                label = cb.evaluate("e => ((e.closest('label') || e.parentElement || e).innerText || '').trim()")
-                want = is_target({"title": label}) or label.lower() == job_title.strip().lower()
-                if want and not cb.is_checked():
+                if not cb.is_checked():
                     try:
                         cb.check(timeout=3000)
                     except Exception:
                         cb.evaluate("e => e.click()")
                 if cb.is_checked():
-                    checked.append(label)
+                    checked.append(labels[i])
             except Exception:
                 continue
         if not checked:
             self.shot(self.shot_path)
             self._cancel(modal)
-            return "fail", "pencerede işaretlenecek housekeeping pozisyonu bulunamadı"
+            return "fail", f"pencerede pozisyon kutusu bulunamadı ({job_title})"
 
         # Personal Note: fill + gerçek tuş vuruşu (sitenin doğrulaması tuş olaylarını dinliyor olabilir)
         town = (location.split(",")[0] or location).strip() or "your area"
         greet = re.sub(r"^\s*the\s+", "", host_name or "", flags=re.I).strip() or "Hiring"
-        note = self.cover_letter.replace("{host}", greet).replace("{town}", town)
+        note = fill_letter(self.cover_letter, greet, town, job_title)
         self.last_note, self.last_positions = note, checked
         ta = modal.locator("textarea").first
         if not ta.count():
@@ -1380,7 +1509,7 @@ class Bot:
             h.update(self.s.host_details(h["url"], with_jobs=False))
             pre = {}
             if not first_run:
-                if not ONLY_FAMOUS and not is_famous_place(h):   # ünlü olmayan sahilde 🟢 puanı için harita lazım
+                if not ONLY_FAMOUS and is_coastal(h) and not is_famous_place(h):   # ünlü olmayan sahilde 🟢 puanı için harita lazım
                     h["nearby"] = self.nearby_get(h["location"], timeout=15)
                 pre[hid] = self.fast_apply(hid, h)
             if NOTIFY_MODE == "all" or has_target(h):
@@ -1434,12 +1563,12 @@ class Bot:
 
     def nearby_start(self, location):
         cache = self.state.setdefault("nearby_cache", {})
-        if location and location not in cache and location not in self.futs:
+        if location and "coast" not in cache.get(location, {}) and location not in self.futs:
             self.futs[location] = self.pool.submit(nearby_places, location)
 
     def nearby_get(self, location, timeout=30):
         cache = self.state.setdefault("nearby_cache", {})
-        if location in cache:
+        if "coast" in cache.get(location, {}):   # eski kayıtlarda deniz bilgisi yok: yeniden çek
             return cache[location]
         fut = self.futs.get(location)
         if fut is None:
@@ -1457,7 +1586,7 @@ class Bot:
 
     def fast_apply(self, hid, h):
         """Yeni ilan için bildirimden ÖNCE başvuru. Dönüş: (satırlar, ekran görüntüleri) ya da None."""
-        matches = [j for j in h.get("jobs", []) if auto_apply_match(j, h)]
+        matches = find_matches(h)
         if not matches:
             return None
         if not AUTO_APPLY or self.state.get("auto_apply_off"):
@@ -1468,7 +1597,7 @@ class Bot:
     def nearby(self, location):
         """Harita verisini konum başına bir kez çeker, sonra hatırlar."""
         cache = self.state.setdefault("nearby_cache", {})
-        if location in cache:
+        if "coast" in cache.get(location, {}):   # eski kayıtlarda deniz bilgisi yok: yeniden çek
             return cache[location]
         res = nearby_places(location)
         if res is not None:
@@ -1521,6 +1650,11 @@ class Bot:
                 pass
             return cached["names"] if cached else None
         a["active"] = {"names": names, "time": time.time()}
+        # Elle yapılanlar dahil görülen her başvuru kalıcı hatırlanır: geri çekilirse tekrar başvurulmaz
+        seen = a.setdefault("seen", [])
+        for n in names + list(sc.last_inactive):
+            if n not in seen:
+                seen.append(n)
         for v in a["applied"].values():
             # Geri çekilen/reddedilen başvuru aktif sayılmaz; kaydı kalır, yani aynı ilana tekrar başvurulmaz
             v["status"] = "ok" if any(same_host(v.get("name", ""), n) for n in names) else "ended"
@@ -1548,11 +1682,18 @@ class Bot:
             return "done", ""
         if key in ("me", "buddy") and any(b in h.get("name", "").lower() for b in SKIP_HOSTS):
             return "done", ""     # başvurusu geri çekilen işveren: tekrar başvurma
+        if "seen" not in a and (self.active(key, sc, force=True) is None or "seen" not in a):
+            return "skip", ""     # geçmiş başvurular henüz okunamadı: geri çekilene yanlışlıkla başvurma, sonra dene
         cached = a.get("active")
+        past = a["seen"] + [v.get("name", "") for v in a["applied"].values()]
+        if was_applied(h["name"], past) and not (
+                cached and any(same_host(h["name"], n) for n in cached["names"])):
+            return "done", ""     # daha önce başvurulmuş, artık aktif değil (geri çekildi/reddedildi)
         if cached and not cached["names"]:
             names = []        # son kontrolde aktif başvuru yoktu: hız için tekrar bakmadan dene
         else:
-            names = self.active(key, sc)
+            # aktif başvuru görünüyor: az önce geri çekilmiş olabilir, 2 dk'dan eskiyse yeniden bak
+            names = self.active(key, sc, force=bool(cached) and time.time() - cached.get("time", 0) > 120)
         if names:
             if any(same_host(h["name"], n) for n in names):
                 a["applied"][hid] = {"name": h["name"], "job": "?", "status": "ok",
@@ -1667,24 +1808,24 @@ class Bot:
             if prev is not None and not new_jobs:
                 continue
             all_new = new_jobs if prev is not None else h.get("jobs", [])
-            targets = [j for j in new_jobs if is_target(j)]
             applied_now = bool(pre and pre.get(hid))
             if not applied_now:
-                if NOTIFY_MODE == "housekeeping" and not [j for j in all_new if is_target(j)]:
+                if NOTIFY_MODE == "housekeeping" and not any(is_housekeeping(j) for j in all_new):
                     continue          # housekeeping yok: mesaj atma
                 if NOTIFY_MODE == "apply" and not [j for j in all_new if auto_apply_match(j, h)]:
                     continue          # kriterlere uymuyor: mesaj atma
             score = second_job_score(h)[0]
-            if targets and score >= 4:
-                head = "🔥🔥 <b>HOUSEKEEPER + İKİNCİ İŞE UYGUN KONUM!</b>"
-            elif targets:
-                head = "🧹 <b>Yeni housekeeper ilanı!</b>"
+            fits = any(auto_apply_match(j, h) for j in all_new)
+            if fits and score >= 4:
+                head = "🔥🔥 <b>SAHİL TATİL YERİ + İKİNCİ İŞE UYGUN!</b>"
+            elif fits:
+                head = "🏖 <b>Sahil tatil yerinde yeni ilan!</b>"
             elif prev is None:
                 head = "🆕 <b>Yeni işveren!</b>"
             else:
                 head = "➕ <b>Yeni pozisyon!</b>"
             shots = []
-            matches = [j for j in new_jobs if auto_apply_match(j, h)]
+            matches = [j for j in find_matches(h) if j in new_jobs]
             if pre is not None and hid in pre:
                 if pre[hid]:
                     lines, shots = pre[hid]
@@ -1696,7 +1837,7 @@ class Bot:
                     lines, shots, _ = self.apply_all(hid, h, matches)
                     if lines:
                         head = "🤖 " + "\n🤖 ".join(lines) + "\n" + head
-            tg_send(fmt_host(h, shown_jobs(all_new) or all_new, head))
+            tg_send(fmt_host(h, shown_jobs(all_new, h) or all_new, head))
             self.send_shots(shots)
 
     def retry_applies(self, hosts):
@@ -1704,8 +1845,8 @@ class Bot:
         Aktif başvurusu olan hesap önbellekten pas geçilir (her döngüde siteye yük bindirmez)."""
         if not AUTO_APPLY or self.state.get("auto_apply_off"):
             return
-        for hid, h in hosts.items():
-            matches = [j for j in h.get("jobs", []) if auto_apply_match(j, h)]
+        for hid, h in sorted(hosts.items(), key=lambda x: host_rank(x[1])):
+            matches = find_matches(h)
             if not matches:
                 continue
             lines, shots = [], []
@@ -1749,6 +1890,9 @@ class Bot:
             out.append("⚠️ Başvuru yapan hesap yok (APPLY_ACCOUNTS / hesap bilgilerini kontrol et)")
         for key, who, _ in self.accounts():
             a = self.acc(key)
+            past = [n for n in a.get("seen", []) if n not in (a.get("active") or {}).get("names", [])]
+            if past:
+                out.append(f"🚫 {esc(who)} tekrar başvurmayacak: {esc(', '.join(past[-15:]))}")
             if a.get("active_err"):
                 out.append(f"   ⚠️ {esc(who)} son kontrol hatası: <code>{esc(a['active_err'])}</code>")
         return "\n" + "\n".join(out)
@@ -1761,8 +1905,9 @@ class Bot:
                 f"travel {money(TRAVEL_COST)}, program {money(PROGRAM_COST)}, hedef {money(GOAL)}.\n"
                 f"Komutlar: /durum /aktif /liste /hepsi")
         for h in hosts.values():
-            if NOTIFY_MODE == "all" or has_target(h):
-                tg_send(fmt_host(h, shown_jobs(h.get("jobs", []))))
+            jobs = shown_jobs(h.get("jobs", []), h)
+            if jobs:
+                tg_send(fmt_host(h, jobs))
 
     def handle_error(self, e):
         self.errors_in_row += 1
@@ -1792,15 +1937,15 @@ class Bot:
                     + (f"\n⚠️ Son hata: <code>{esc(self.state['last_error'])}</code>"
                        if self.state.get("last_error") else ""), chat_id=chat_id)
         elif cmd == "/liste":
-            rows = [(finance(j, h)["final"], j, h) for h in hosts.values() for j in shown_jobs(h.get("jobs", []))]
+            rows = [(finance(j, h)["final"], j, h) for h in hosts.values() for j in shown_jobs(h.get("jobs", []), h)]
             if not rows:
-                tg_send("Henüz pozisyon yok.", chat_id=chat_id)
+                tg_send("Şu an kriterlerine uyan pozisyon yok.", chat_id=chat_id)
                 return
             rows.sort(key=lambda r: -r[0])
-            lines = ["📋 <b>Housekeeping pozisyonları</b> (4 ay sonu tahmini, en iyiden)\n"
+            lines = ["📋 <b>Kriterlerine uyan pozisyonlar</b> (4 ay sonu tahmini, en iyiden)\n"
                      if NOTIFY_MODE != "all" else "📋 <b>Tüm pozisyonlar</b> (4 ay sonu tahmini, en iyiden)\n"]
             for final, j, h in rows[:40]:
-                mark = "🧹" if is_target(j) else "💼"
+                mark = "🧹" if is_housekeeping(j) else "💼"
                 ok = "✅" if final >= GOAL else "❌"
                 lines.append(f"{ok} {mark} {esc(j['title'])} — {esc(h['name'])}, {esc(h['location'])}: "
                              f"<b>{money(final)}</b>")
@@ -1827,13 +1972,14 @@ class Bot:
             tg_send("🤖 Otomatik başvuru açık." + self.status_lines(), chat_id=chat_id)
         elif cmd == "/hepsi":
             for h in hosts.values():
-                if NOTIFY_MODE == "all" or has_target(h):
-                    tg_send(fmt_host(h, shown_jobs(h.get("jobs", []))), chat_id=chat_id)
+                jobs = shown_jobs(h.get("jobs", []), h)
+                if jobs:
+                    tg_send(fmt_host(h, jobs), chat_id=chat_id)
             if not hosts:
                 tg_send("Henüz veri yok.", chat_id=chat_id)
         elif cmd in ("/start", "/yardim", "/help"):
-            tg_send("/durum – bot çalışıyor mu\n/liste – tüm pozisyonlar, 4 ay sonu tahminine göre\n"
-                    "/hepsi – tüm ilanlar ayrıntılı\n/otomatik_kapat, /otomatik_ac – otomatik başvuru\n"
+            tg_send("/durum – bot çalışıyor mu\n/liste – kriterlerine uyan pozisyonlar, 4 ay sonu tahminine göre\n"
+                    "/hepsi – uyan ilanlar ayrıntılı\n/otomatik_kapat, /otomatik_ac – otomatik başvuru\n"
                     "/aktif – başvuru yapan hesapların My Hosts'unu şimdi kontrol et",
                     chat_id=chat_id)
 
