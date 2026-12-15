@@ -77,7 +77,9 @@ APPLY_ACCOUNTS = [k.strip().lower() for k in env("APPLY_ACCOUNTS", "me,buddy,fri
 TG_TOKEN = env("TELEGRAM_BOT_TOKEN")
 TG_CHAT = env("TELEGRAM_CHAT_ID")
 
-# Artık ŞART DEĞİL: sadece housekeeping ilanlarını 🧹 ile işaretlemek ve formda aynı tür kutuları seçmek için.
+# --- SADECE housekeeping'e başvur: "true". "false" = housekeeping şartı yok, sadece öncelikli.
+ONLY_HOUSEKEEPING = env("ONLY_HOUSEKEEPING", "true").lower() == "true"
+# Başlığında bunlardan biri geçen pozisyon housekeeping sayılır.
 TARGET_KEYWORDS = [k.strip().lower() for k in env(
     "TARGET_KEYWORDS",
     "housekeep,room attendant,room cleaner,cleaner,cleaning,laundry,turndown,janitor,custodian",
@@ -104,7 +106,7 @@ FAMOUS_PLACES = [k.strip().lower() for k in env(
 ).split(",") if k.strip()]   # "naples | florida" = adı Naples VE eyaleti Florida
 # --- SADECE ünlü sahillere otomatik başvur: "true" yap. "false" = ünlü olmayan sahillere de (🟢 ise) başvurur.
 ONLY_FAMOUS = env("ONLY_FAMOUS", "false").lower() == "true"
-# --- Telegram mesajları: "apply" = sadece kriterlere uyan ilanlar (her pozisyon) + başvurular,
+# --- Telegram mesajları: "apply" = sadece kriterlere uyan ilanlar + başvurular,
 #     "housekeeping" = sadece housekeeping ilanları + başvurular, "all" = her ilan
 NOTIFY_MODE = env("NOTIFY_MODE", "apply").lower()
 
@@ -695,8 +697,8 @@ def is_lively(h):
 
 
 def auto_apply_match(job, h):
-    """İstenen iş: deniz kenarında, canlı tatil yerinde, ikinci işe uygun HERHANGİ bir pozisyon
-    (EXCLUDE_KEYWORDS hariç).
+    """İstenen iş: deniz kenarında, canlı tatil yerinde, ikinci işe uygun housekeeping
+    (ONLY_HOUSEKEEPING=false ise her pozisyon; EXCLUDE_KEYWORDS hariç).
     - Ünlü sahil (FAMOUS_PLACES): ilan 'ikinci iş yok' demiyorsa yeter -> harita beklemeden hemen başvurur.
     - Diğer yerler (ONLY_FAMOUS=false ise): haritada deniz kıyısı + canlı merkez + ikinci iş puanı 🟢 (≥4)."""
     if not is_target(job) or h.get("second_job_field") == "no" or h.get("second_job_negative"):
@@ -749,7 +751,9 @@ def is_housekeeping(job):
 
 
 def is_target(job):
-    """Başvurulabilir pozisyon: housekeeping şartı yok, sadece EXCLUDE_KEYWORDS elenir."""
+    """Başvurulabilir pozisyon: housekeeping olmalı (ONLY_HOUSEKEEPING), EXCLUDE_KEYWORDS elenir."""
+    if ONLY_HOUSEKEEPING and not is_housekeeping(job):
+        return False
     return not any(k in job["title"].lower() for k in EXCLUDE_KEYWORDS)
 
 
