@@ -129,6 +129,7 @@ STATE_TAX_DEFAULT = fenv("STATE_TAX_DEFAULT", 0.04)
 
 CHECK_INTERVAL = int(env("CHECK_INTERVAL", "120"))
 FULL_REFRESH_MIN = int(env("FULL_REFRESH_MIN", "15"))
+DETAILS_PER_SCAN = int(env("DETAILS_PER_SCAN", "8"))    # tam taramada en fazla bu kadar işverenin ayrıntısı okunur
 HEARTBEAT_HOUR = int(env("HEARTBEAT_HOUR", "10"))
 STATE_FILE = env("STATE_FILE", "state.json")
 SESSION_FILE = env("SESSION_FILE", "session.json")
@@ -1053,12 +1054,32 @@ class Scraper:
             p.get_by_role("button", name=re.compile(r"log ?in", re.I)).first.click()
         except Exception:
             pw.press("Enter")
-        try:
-            p.get_by_text("CIEE Connect", exact=False).first.wait_for(timeout=45_000)
-        except PWTimeout:
-            raise RuntimeError("Giriş başarısız (CIEE Connect görünmedi). Şifre değişmiş olabilir.")
+        if not self.login_done():
+            raise RuntimeError("CIEE sitesi yavaş: giriş tamamlanamadı, tekrar deneyeceğim.")
         self.logins += 1
         self.ctx.storage_state(path=self.session_file)
+
+    def login_done(self):
+        """Girişin bitmesini bekler. Site 'Logging in...'de takılırsa (oturum aslında açılmış olabilir)
+        ana sayfayı yeniden açıp bakar; böylece şifre boşuna tekrar gönderilmez."""
+        p = self.page
+        ready = """() => /CIEE Connect/i.test(document.body.innerText)"""
+        wrong = re.compile(r"(invalid|incorrect|wrong)[^.\n]{0,40}(user|password|login|credential)|"
+                           r"(password|user ?name|credentials?)[^.\n]{0,30}(invalid|incorrect|not match)", re.I)
+        for wait in (25_000, 30_000, 30_000):
+            try:
+                p.wait_for_function(ready, timeout=wait)
+                return True
+            except PWTimeout:
+                pass
+            try:
+                if wrong.search(p.inner_text("body")):
+                    raise RuntimeError("Giriş başarısız: site kullanıcı adı veya şifreyi kabul etmedi.")
+                log("Giriş takıldı, ana sayfa yeniden açılıyor")
+                p.goto(BASE + "/", wait_until="domcontentloaded")
+            except PWTimeout:
+                pass
+        return False
 
     def go_home(self):
         p = self.page
@@ -1171,6 +1192,7 @@ class Scraper:
                 time.sleep(1.2)
                 nxt = titles[i + 1] if i + 1 < len(titles) else None
                 job.update(parse_job_details(p.inner_text("body"), job["title"], nxt))
+                job["detailed"] = True
             except Exception as e:
                 log("Pozisyon ayrıntısı okunamadı:", type(e).__name__)
 
@@ -1481,6 +1503,7 @@ class Bot:
         self.s = scraper
         self.extra = {}                                 # ek hesapların tarayıcıları (buddy, friend)
         self.pool = ThreadPoolExecutor(max_workers=1)   # harita sorguları arka planda (OSM: sırayla)
+        self.slow_pool = ThreadPoolExecutor(max_workers=1)   # eski ilanların haritası (yenileri bekletmesin)
         self.futs = {}
         self.state = load_state()
         self.state.setdefault("hosts", {})
@@ -1523,22 +1546,30 @@ class Bot:
                 self.notify_changes(old, {hid: h}, pre)
 
         # 2) Sonra eski işverenler (tam taramada yeni pozisyon var mı diye tekrar okunur)
-        refreshed = {}
+        refreshed, detail_left = {}, DETAILS_PER_SCAN
         for hid, h in listed.items():
             if hid in hosts:
                 continue
             if not do_full:
                 merged = dict(old[hid])
                 merged.update(h)
+                merged["nearby"] = self.nearby_ready(merged.get("location")) or merged.get("nearby")
                 hosts[hid] = merged
             else:
+                self.poll_commands()          # tarama sürerken de Telegram komutlarına cevap ver
                 h.update(self.s.host_details(h["url"], with_jobs=False))
                 if NOTIFY_MODE == "all" or has_target(h):
-                    try:
-                        self.s.job_details(h, self.s.local_url(h["url"]))
-                    except Exception as e:
-                        log("Pozisyon ayrıntıları alınamadı:", type(e).__name__)
-                    h["nearby"] = self.nearby(h["location"])
+                    # Ayrıntısı daha önce okunmuş pozisyonları tekrar okuma; kalanları taramalara yay (hız)
+                    known = {j["title"]: j for j in old[hid].get("jobs", []) if j.get("detailed") or j.get("hours")}
+                    h["jobs"] = [{**known.get(j["title"], {}), **j} for j in h["jobs"]]
+                    if detail_left > 0 and any(j["title"] not in known for j in h["jobs"]):
+                        detail_left -= 1
+                        try:
+                            self.s.job_details(h, self.s.local_url(h["url"]))
+                        except Exception as e:
+                            log("Pozisyon ayrıntıları alınamadı:", type(e).__name__)
+                    self.nearby_start(h["location"], self.slow_pool)
+                    h["nearby"] = self.nearby_ready(h["location"]) or old[hid].get("nearby")
                 hosts[hid] = refreshed[hid] = h
                 time.sleep(random.uniform(0.3, 0.8))
         if do_full:
@@ -1561,10 +1592,21 @@ class Bot:
         save_state(self.state)
         log(f"Kontrol tamam: {len(hosts)} işveren{' (tam tarama)' if do_full else ''}")
 
-    def nearby_start(self, location):
+    def nearby_ready(self, location):
+        """Harita verisi hazırsa döndürür, hiç beklemez."""
+        cache = self.state.setdefault("nearby_cache", {})
+        fut = self.futs.get(location)
+        if fut is not None and fut.done():
+            self.futs.pop(location, None)
+            if fut.exception() is None and fut.result():
+                cache[location] = fut.result()
+        res = cache.get(location)
+        return res if res and "coast" in res else None
+
+    def nearby_start(self, location, pool=None):
         cache = self.state.setdefault("nearby_cache", {})
         if location and "coast" not in cache.get(location, {}) and location not in self.futs:
-            self.futs[location] = self.pool.submit(nearby_places, location)
+            self.futs[location] = (pool or self.pool).submit(nearby_places, location)
 
     def nearby_get(self, location, timeout=30):
         cache = self.state.setdefault("nearby_cache", {})
@@ -2046,6 +2088,7 @@ def run_loop():
                 if time.time() - s.started > 6 * 3600 or (bot.errors_in_row and bot.errors_in_row % 3 == 0):
                     s.start()
                     bot.close_extra()
+                bot.poll_commands()         # /otomatik_kapat başvurudan ÖNCE işlensin
                 bot.check()
                 if not active_checked:      # açılışta bir kez iki hesabın My Hosts'una bak
                     bot.refresh_active()
@@ -2069,7 +2112,8 @@ def run_loop():
                 bot.poll_commands(timeout=int(max(1, min(50, end - time.time()))))
         s.close()
         bot.close_extra()
-        bot.pool.shutdown(wait=False)
+        bot.pool.shutdown(wait=False, cancel_futures=True)
+        bot.slow_pool.shutdown(wait=False, cancel_futures=True)
 
 
 if __name__ == "__main__":
