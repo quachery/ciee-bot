@@ -61,6 +61,11 @@ BUDDY_COVER_LETTER = env("BUDDY_COVER_LETTER")
 BUDDY_SESSION_FILE = env("BUDDY_SESSION_FILE", "session_buddy.json")
 # Bora SADECE bu işverenlere otomatik başvurur (adında geçmesi yeter, virgülle ayır). Boş "" = her uygun ilana.
 BUDDY_ONLY = [k.strip().lower() for k in env("BUDDY_ONLY", "").split(",") if k.strip()]
+# Ahmed'in aktif başvurusu olan işyerinde Bora'nın başvurusu yoksa: Bora SADECE o işyerine başvurur, ilan gelene
+# kadar bekler (orada housekeeping/sahil şartı aranmaz). "false" = kapalı.
+BUDDY_FOLLOW = env("BUDDY_FOLLOW", "true").lower() == "true"
+# Ahmed'in o işyerindeki pozisyonu bilinmiyorsa (elle başvurmuşsa) adında bu geçen pozisyon tercih edilir.
+BUDDY_FOLLOW_JOB = env("BUDDY_FOLLOW_JOB", "host").lower()
 # Ahmed ve Bora bu işverenlere ARTIK başvurmaz (geri çekilenler; virgülle ayır). Arkadaşı etkilemez.
 SKIP_HOSTS = [k.strip().lower() for k in env("SKIP_HOSTS", "island house").split(",") if k.strip()]
 # --- Üçüncü hesap (arkadaş): bizim başvurularımızdan BAĞIMSIZ, aynı kriterlere uyan ilanlara başvurur (boşsa kapalı)
@@ -1522,7 +1527,9 @@ class Bot:
         # 1) Önce YENİ işverenler (ünlü sahiller önce): sayfayı oku -> uygunsa HEMEN başvur ->
         #    sonra pozisyon ayrıntıları + harita -> bildir
         hosts = {}
-        new_ids = sorted((hid for hid in listed if hid not in old), key=lambda i: priority(listed[i]))
+        waiting = self.buddy_targets(max_age=None)      # Bora'nın beklediği işyeri en önce
+        new_ids = sorted((hid for hid in listed if hid not in old),
+                         key=lambda i: (not was_applied(listed[i].get("name"), waiting), priority(listed[i])))
         for hid in new_ids:                       # listeden kalkıp tekrar düşen ilan: deneme haklarını sıfırla
             for a in self.state.get("acc", {}).values():
                 if hid not in a.get("applied", {}):
@@ -1633,11 +1640,13 @@ class Bot:
     def fast_apply(self, hid, h):
         """Yeni ilan için bildirimden ÖNCE başvuru. Dönüş: (satırlar, ekran görüntüleri) ya da None."""
         matches = find_matches(h)
-        if not matches:
+        if not matches and not was_applied(h.get("name"), self.buddy_targets(max_age=None)):
             return None
         if not AUTO_APPLY or self.state.get("auto_apply_off"):
             return ["Kriterlerine uyuyor ama otomatik başvuru kapalı → <b>HEMEN ELLE BAŞVUR!</b>"], []
         lines, shots, _ = self.apply_all(hid, h, matches)
+        if not matches and not lines:
+            return None
         return lines, shots
 
     def nearby(self, location):
@@ -1713,20 +1722,54 @@ class Bot:
         for key, _, sc in self.accounts():
             self.active(key, sc, force=True)
 
+    def buddy_targets(self, max_age=ACTIVE_CHECK_MIN * 60):
+        """Ahmed'in aktif başvurusu olup Bora'nın hiç başvurmadığı işyerleri. Doluysa Bora sadece bunlara başvurur.
+        max_age: Ahmed'in My Hosts bilgisi bu kadar saniyeden eskiyse yeniden bak (None = hiç bakma, hafızadaki)."""
+        if not BUDDY_FOLLOW or not any(k == "buddy" for k, _, _ in self.accounts()):
+            return []
+        c = self.acc("me").get("active")
+        if max_age is not None and (not c or time.time() - c.get("time", 0) >= max_age):
+            names = self.active("me", self.s, force=True)
+        else:
+            names = c["names"] if c else []
+        b = self.acc("buddy")
+        past = (b.get("seen", []) + (b.get("active") or {}).get("names", [])
+                + [v.get("name", "") for v in b["applied"].values()])
+        return [n for n in names or [] if not was_applied(n, past)]
+
+    def follow_job(self, h):
+        """Bora'nın beklediği işyerinde başvuracağı pozisyon: Ahmed'inkiyle aynı; bilinmiyorsa/yoksa en uygunu."""
+        jobs = h.get("jobs", [])
+        mine = [v.get("job") for v in self.acc("me")["applied"].values()
+                if v.get("status") == "ok" and was_applied(h.get("name"), [v.get("name", "")])]
+        same = [j for j in jobs if j["title"] in mine]
+        if same:
+            return same[0]
+        ok = [j for j in jobs if not any(k in j["title"].lower() for k in EXCLUDE_KEYWORDS)]
+        return min(ok, default=None, key=lambda j: (
+            not (BUDDY_FOLLOW_JOB and BUDDY_FOLLOW_JOB in j["title"].lower()),
+            not is_housekeeping(j), -finance(j, h)["final"]))
+
+    def job_for(self, key, h, matches, targets):
+        """Bu hesap bu ilanda hangi pozisyona başvursun? Dönüş: (pozisyon ya da None, bekleme kuralıyla mı)"""
+        if key == "buddy" and targets:
+            return (self.follow_job(h), True) if was_applied(h.get("name"), targets) else (None, False)
+        return (matches[0] if matches else None), False
+
     def ok_count(self, key):
         return sum(1 for v in self.acc(key)["applied"].values() if v.get("status") == "ok")
 
-    def pre_check(self, key, who, h, hid, sc):
+    def pre_check(self, key, who, h, hid, sc, follow=False):
         """Başvurmadan önceki kontroller. None = başvur; değilse (durum, satır)."""
         a = self.acc(key)
         w = esc(who)
         if hid in a["applied"] or a["tries"].get(hid, 0) >= APPLY_TRY_MAX:
             return "done", ""
-        if key == "buddy" and BUDDY_ONLY and not any(b in h.get("name", "").lower() for b in BUDDY_ONLY):
+        if key == "buddy" and not follow and BUDDY_ONLY and not any(b in h.get("name", "").lower() for b in BUDDY_ONLY):
             return "done", ""     # Bora sadece BUDDY_ONLY listesindeki işverenlere başvurur (sessizce geç)
         if key == "friend" and FRIEND_ONLY and not any(b in h.get("name", "").lower() for b in FRIEND_ONLY):
             return "done", ""
-        if key in ("me", "buddy") and any(b in h.get("name", "").lower() for b in SKIP_HOSTS):
+        if key in ("me", "buddy") and not follow and any(b in h.get("name", "").lower() for b in SKIP_HOSTS):
             return "done", ""     # başvurusu geri çekilen işveren: tekrar başvurma
         if "seen" not in a and (self.active(key, sc, force=True) is None or "seen" not in a):
             return "skip", ""     # geçmiş başvurular henüz okunamadı: geri çekilene yanlışlıkla başvurma, sonra dene
@@ -1749,7 +1792,7 @@ class Bot:
             return "skip", f"⏭ <b>{w}</b>: aktif başvurun var ({esc(names[0])}), atladım"
         return None
 
-    def submit(self, key, sc, hid, h, job):
+    def submit(self, key, sc, hid, h, job, follow=False):
         a = self.acc(key)
         a["tries"][hid] = a["tries"].get(hid, 0) + 1
         t = time.time()
@@ -1765,6 +1808,8 @@ class Bot:
         log(f"Başvuru ({key}): {status} {info} ({time.time() - t:.0f} sn)")
         if status == "fail" and info == FULL_MSG:
             a["tries"][hid] = max(0, a["tries"][hid] - 1)   # ilan dolu: hak yeme, tekrar düşerse dene
+        elif follow and status == "fail" and "Apply Now' butonu yok" in info:
+            a["tries"][hid] = max(0, a["tries"][hid] - 1)   # beklenen işyeri: yer açılana kadar denemeye devam
         if status == "fail" and "Apply Now' butonu yok" in info:
             self.active(key, sc, force=True)   # elle başvurmuş olabilirsin: önbelleği tazele
         return status, info
@@ -1807,12 +1852,12 @@ class Bot:
         line = f"❌ <b>{w}: başvuru olmadı</b> – {esc(info)}.{more} <b>Uygunsa HEMEN ELLE BAŞVUR!</b>"
         return "fail", line, shot
 
-    def try_apply(self, key, who, sc, hid, h, job, loud=True):
+    def try_apply(self, key, who, sc, hid, h, job, follow=False):
         """Tek hesap: kontrol -> başvur -> doğrula. Dönüş: (durum, satır, ekran görüntüsü)"""
-        r = self.pre_check(key, who, h, hid, sc)
+        r = self.pre_check(key, who, h, hid, sc, follow)
         if r:
             return r[0], r[1], None
-        status, info = self.submit(key, sc, hid, h, job)
+        status, info = self.submit(key, sc, hid, h, job, follow)
         return self.finish(key, who, sc, hid, h, job, status, info)
 
     def apply_all(self, hid, h, jobs, loud=True):
@@ -1820,19 +1865,27 @@ class Bot:
         doğrulamayı (My Hosts) ikisi de gönderildikten sonra yapar.
         Son bilinen durumda aktif başvurusu olan hesap EN SONA alınır: onun My Hosts kontrolü
         (önbellek eskiyse ~10 sn) diğer hesabın başvurusunu geciktirmesin."""
-        job = jobs[0]
+        targets = self.buddy_targets(max_age=None)
         lines, shots, results, sent = [], [], {}, []
         accs = sorted(self.accounts(), key=lambda x: bool((self.acc(x[0]).get("active") or {}).get("names")))
         for key, who, sc in accs:
-            r = self.pre_check(key, who, h, hid, sc)
+            job, follow = self.job_for(key, h, jobs, targets)
+            if job is None and key == "buddy" and targets and jobs:
+                targets = self.buddy_targets(max_age=120)      # Ahmed az önce geri çekmiş olabilir
+                job, follow = self.job_for(key, h, jobs, targets)
+                if job is None:
+                    lines.append(f"⏳ <b>{esc(who)}</b>: sadece {esc(', '.join(targets))} ilanını bekliyor, atladım")
+            if job is None:
+                continue
+            r = self.pre_check(key, who, h, hid, sc, follow)
             if r:
                 results[key] = r[0]
                 if r[1]:
                     lines.append(r[1])
                 continue
-            status, info = self.submit(key, sc, hid, h, job)
-            sent.append((key, who, sc, status, info))
-        for key, who, sc, status, info in sent:
+            status, info = self.submit(key, sc, hid, h, job, follow)
+            sent.append((key, who, sc, job, status, info))
+        for key, who, sc, job, status, info in sent:
             st, line, shot = self.finish(key, who, sc, hid, h, job, status, info)
             results[key] = st
             lines.append(line)
@@ -1891,12 +1944,23 @@ class Bot:
         Aktif başvurusu olan hesap önbellekten pas geçilir (her döngüde siteye yük bindirmez)."""
         if not AUTO_APPLY or self.state.get("auto_apply_off"):
             return
-        for hid, h in sorted(hosts.items(), key=lambda x: host_rank(x[1])):
+        targets = self.buddy_targets()
+        if targets != self.state.get("buddy_waiting", []):
+            self.state["buddy_waiting"] = targets
+            if targets:
+                tg_send(f"⏳ <b>{esc(BUDDY_NAME)}</b> artık sadece şu işyerine başvuracak, ilan gelene kadar bekliyor: "
+                        f"<b>{esc(', '.join(targets))}</b>")
+            else:
+                tg_send(f"▶️ <b>{esc(BUDDY_NAME)}</b> için bekleme bitti.")
+        for hid, h in sorted(hosts.items(), key=lambda x: (not was_applied(x[1].get("name"), targets), host_rank(x[1]))):
             matches = find_matches(h)
-            if not matches:
+            if not matches and not was_applied(h.get("name"), targets):
                 continue
             lines, shots = [], []
             for key, who, sc in self.accounts():
+                job, follow = self.job_for(key, h, matches, targets)
+                if job is None:
+                    continue
                 a = self.acc(key)
                 if hid in a["applied"] or a["tries"].get(hid, 0) >= APPLY_TRY_MAX:
                     continue
@@ -1905,7 +1969,7 @@ class Bot:
                 cached = a.get("active")
                 if (cached and cached["names"] and time.time() - cached.get("time", 0) < ACTIVE_CHECK_MIN * 60):
                     continue  # aktif başvurusu var, önbellek tazelenene kadar bekle
-                st, line, shot = self.try_apply(key, who, sc, hid, h, matches[0], loud=False)
+                st, line, shot = self.try_apply(key, who, sc, hid, h, job, follow)
                 last_try = a["tries"].get(hid, 0) >= APPLY_TRY_MAX
                 if st == "ok" or (st == "fail" and last_try):
                     lines.append(line)
@@ -1914,7 +1978,7 @@ class Bot:
                 elif shot and os.path.exists(shot):
                     os.remove(shot)
             if lines:
-                tg_send(fmt_host(h, matches, "🤖 <b>Tekrar deneme sonucu</b>\n🤖 " + "\n🤖 ".join(lines)))
+                tg_send(fmt_host(h, matches or h["jobs"], "🤖 <b>Tekrar deneme sonucu</b>\n🤖 " + "\n🤖 ".join(lines)))
                 self.send_shots(shots)
 
     def status_lines(self):
@@ -1934,6 +1998,9 @@ class Bot:
                        + (f" · sadece: {esc(', '.join(FRIEND_ONLY))}" if key == "friend" and FRIEND_ONLY else ""))
         if not out:
             out.append("⚠️ Başvuru yapan hesap yok (APPLY_ACCOUNTS / hesap bilgilerini kontrol et)")
+        waiting = self.buddy_targets(max_age=None)
+        if waiting:
+            out.append(f"⏳ {esc(BUDDY_NAME)} sadece şunu bekliyor: {esc(', '.join(waiting))}")
         for key, who, _ in self.accounts():
             a = self.acc(key)
             past = [n for n in a.get("seen", []) if n not in (a.get("active") or {}).get("names", [])]
